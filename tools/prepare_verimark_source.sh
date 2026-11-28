@@ -8,6 +8,7 @@ source "${project_root}/packaging/versions.env"
 upstream_dir="${project_root}/upstream/synaTudorMiS"
 worktree_dir="${project_root}/worktrees/synaTudorMiS-verimark"
 patch_file="${project_root}/${VERIMARK_PATCH}"
+hardening_patch_file="${project_root}/${VERIMARK_HARDENING_PATCH}"
 
 for command in git sha256sum; do
   if ! command -v "${command}" >/dev/null 2>&1; then
@@ -15,15 +16,20 @@ for command in git sha256sum; do
     exit 1
   fi
 done
-if [[ ! -f ${patch_file} ]]; then
-  echo "VeriMark libfprint patch is missing: ${patch_file}" >&2
-  exit 1
-fi
-actual_patch_hash=$(sha256sum "${patch_file}" | awk '{print $1}')
-if [[ ${actual_patch_hash} != "${VERIMARK_PATCH_SHA256}" ]]; then
-  echo "VeriMark patch checksum mismatch; refusing to apply it." >&2
-  exit 1
-fi
+verify_patch()
+{
+  local file=$1 expected_hash=$2
+  if [[ ! -f ${file} ]]; then
+    echo "VeriMark libfprint patch is missing: ${file}" >&2
+    exit 1
+  fi
+  if [[ $(sha256sum "${file}" | awk '{print $1}') != "${expected_hash}" ]]; then
+    echo "VeriMark patch checksum mismatch; refusing to apply ${file}." >&2
+    exit 1
+  fi
+}
+verify_patch "${patch_file}" "${VERIMARK_PATCH_SHA256}"
+verify_patch "${hardening_patch_file}" "${VERIMARK_HARDENING_PATCH_SHA256}"
 
 if [[ ! -e ${upstream_dir} ]]; then
   git clone --filter=blob:none "${SYNATUDORMIS_REPOSITORY}" "${upstream_dir}"
@@ -61,12 +67,17 @@ if [[ ${current_tree} == "${VERIMARK_PATCHED_TREE}" ]]; then
   exit 0
 fi
 current_commit=$(git -C "${worktree_dir}" rev-parse HEAD)
-if [[ ${current_commit} != "${SYNATUDORMIS_BASE_COMMIT}" ]]; then
-  echo "VeriMark worktree is neither the pinned base nor the patched tree." >&2
+if [[ ${current_commit} == "${SYNATUDORMIS_BASE_COMMIT}" ]]; then
+  git -C "${worktree_dir}" am --committer-date-is-author-date "${patch_file}"
+  current_tree=$(git -C "${worktree_dir}" rev-parse HEAD^{tree})
+fi
+if [[ ${current_tree} != "${VERIMARK_PATCH_TREE}" ]]; then
+  echo "VeriMark worktree is neither the pinned base nor a known patched tree." >&2
   exit 1
 fi
 
-git -C "${worktree_dir}" am --committer-date-is-author-date "${patch_file}"
+git -C "${worktree_dir}" am --committer-date-is-author-date \
+  "${hardening_patch_file}"
 current_tree=$(git -C "${worktree_dir}" rev-parse HEAD^{tree})
 if [[ ${current_tree} != "${VERIMARK_PATCHED_TREE}" ]]; then
   echo "Applied patch produced an unexpected source tree." >&2

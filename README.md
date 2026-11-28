@@ -76,10 +76,10 @@ tools/build_verimark_libfprint.sh
 ```
 
 The first command clones the pinned `synaTudorMiS` revision and applies the
-checksummed patch. The second creates or reuses a dedicated Fedora container,
-installs its build dependencies, builds libfprint, and runs the focused
-Kensington test. Both commands are safe to run again after an interrupted
-build.
+two checksummed patches: Kensington support, then TLS hardening. The second
+creates or reuses a dedicated Fedora container, installs its build
+dependencies, builds libfprint, and runs the focused Kensington and TLS tests.
+Both commands are safe to run again after an interrupted build.
 
 ### 2. Restore or create pairing state
 

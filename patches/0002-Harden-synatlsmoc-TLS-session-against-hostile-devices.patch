@@ -1,0 +1,459 @@
+From 9d882c2ed25af0d295cf194ebea220b52c813fc6 Mon Sep 17 00:00:00 2001
+From: Camilo Rivera <camilo@riverapineda.com>
+Date: Sat, 28 Nov 2026 18:48:51 +0200
+Subject: [PATCH] Harden synatlsmoc TLS session against hostile devices
+
+Require a finished handshake with active cipher suites before any application data is accepted, wrapped or unwrapped, and fail the open state machine if the sensor stops mid-handshake. Propagate AES-GCM authentication failures instead of passing unauthenticated plaintext on. Bound the server hello session id and store it in a correctly sized buffer instead of overflowing the 7-byte allocation. Replace g_assert checks on device-supplied data with protocol errors, and discard unfinished host sessions on reopen.
+---
+ .../libfprint/drivers/synatlsmoc/synatlsmoc.c |  71 +++++++--
+ .../drivers/synatlsmoc/tls_session.c          |  59 ++++++-
+ .../drivers/synatlsmoc/tls_session.h          |   1 +
+ libfprint/libfprint/tests/meson.build         |  15 ++
+ .../libfprint/tests/test-synatlsmoc-tls.c     | 148 ++++++++++++++++++
+ 5 files changed, 278 insertions(+), 16 deletions(-)
+ create mode 100644 libfprint/libfprint/tests/test-synatlsmoc-tls.c
+
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+index be037a4..198a5b0 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+@@ -997,12 +997,20 @@ recv_tls_data (FpDevice *device, guint8 *buffer_in, gsize length_in, GError *err
+                                        &local_error))
+     {
+       fpi_ssm_mark_failed (self->task_ssm, local_error);
++      return;
+     }
+ 
+   if (tls_session_has_data (self->session))
+     {
+       fpi_ssm_jump_to_state (self->task_ssm, OPEN_TLS_SEND_DATA);
+     }
++  else if (!tls_session_is_established (self->session))
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (
++                               FP_DEVICE_ERROR_PROTO,
++                               "Sensor stopped before the TLS handshake finished"));
++    }
+   else
+     {
+       fpi_ssm_next_state (self->task_ssm);
+@@ -1318,7 +1326,13 @@ recv_event_read (FpDevice *device, guint8 *buffer_in, gsize length_in, GError *e
+   /* parse number of pending events */
+   if (self->event_read_in_legacy_mode)
+     {
+-      g_assert (recv_num_pending_events >= recv_num_events);
++      if (recv_num_pending_events < recv_num_events)
++        {
++          fpi_ssm_mark_failed (self->task_ssm,
++                               set_and_report_error (FP_DEVICE_ERROR_PROTO,
++                                                     "Invalid pending event count"));
++          return;
++        }
+       self->num_pending_events = recv_num_pending_events - recv_num_events;
+     }
+   else
+@@ -1969,9 +1983,15 @@ recv_identify_match (FpDevice *device, guint8 *buffer_in, gsize length_in, GErro
+       return;
+     }
+ 
+-  g_assert (template_id_size == sizeof (Db2Id));
+-  g_assert (user_id_size == sizeof (FpUserId));
+-  g_assert (finger_id_size == sizeof (FingerId));
++  if (template_id_size != sizeof (Db2Id) ||
++      user_id_size != sizeof (FpUserId) ||
++      finger_id_size != sizeof (FingerId))
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           set_and_report_error (FP_DEVICE_ERROR_PROTO,
++                                                 "Invalid identify match data size"));
++      return;
++    }
+ 
+   /* Create a new print from template_id, user_id and finger_id and then see
+    * if it matches the one indicated */
+@@ -2129,7 +2149,13 @@ recv_get_image_metrics (FpDevice *device, guint8 *buffer_in, gsize length_in, GE
+       switch (image_metrics_type)
+         {
+         case MIS_IMAGE_METRICS_IPL_FINGER_COVERAGE:
+-          g_assert (image_metrics_length == 4);
++          if (image_metrics_length != 4)
++            {
++              fpi_ssm_mark_failed (self->task_ssm,
++                                   set_and_report_error (FP_DEVICE_ERROR_PROTO,
++                                                         "Invalid image metrics length"));
++              return;
++            }
+ 
+           guint32 ipl_coverage;
+           read_ok &= fpi_byte_reader_get_uint32_le (&reader, &ipl_coverage);
+@@ -2138,7 +2164,13 @@ recv_get_image_metrics (FpDevice *device, guint8 *buffer_in, gsize length_in, GE
+           (void) ipl_coverage;
+           break;
+         case MIS_IMAGE_METRICS_IMG_QUALITY:
+-          g_assert (image_metrics_length == 8);
++          if (image_metrics_length != 8)
++            {
++              fpi_ssm_mark_failed (self->task_ssm,
++                                   set_and_report_error (FP_DEVICE_ERROR_PROTO,
++                                                         "Invalid image metrics length"));
++              return;
++            }
+ 
+           guint32 matcher_img_quality, matcher_sensor_coverage;
+           read_ok &= fpi_byte_reader_get_uint32_le (&reader, &matcher_img_quality);
+@@ -2682,7 +2714,13 @@ recv_db2_get_payload_data (FpDevice *device, guint8 *buffer_in, gsize length_in,
+       return;
+     }
+ 
+-  g_assert (fpi_byte_reader_get_remaining (&reader) == 0);
++  if (fpi_byte_reader_get_remaining (&reader) != 0)
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           set_and_report_error (FP_DEVICE_ERROR_PROTO,
++                                                 "Unexpected trailing DB2 payload data"));
++      return;
++    }
+ 
+   g_autoptr (TagVal) tagval = NULL;
+   if (!tagval_new_from_bytes (&tagval, payload_data, payload_size, &local_error))
+@@ -2706,9 +2744,15 @@ recv_db2_get_payload_data (FpDevice *device, guint8 *buffer_in, gsize length_in,
+       return;
+     }
+ 
+-  g_assert (template_id_len == sizeof (Db2Id));
+-  g_assert (user_id_len == sizeof (FpUserId));
+-  g_assert (finger_id_len == sizeof (FingerId));
++  if (template_id_len != sizeof (Db2Id) ||
++      user_id_len != sizeof (FpUserId) ||
++      finger_id_len != sizeof (FingerId))
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           set_and_report_error (FP_DEVICE_ERROR_PROTO,
++                                                 "Invalid DB2 print data size"));
++      return;
++    }
+ 
+   fp_dbg ("Parsed one device-stored print reference");
+ 
+@@ -3563,6 +3607,13 @@ synatlsmoc_open_run_state (FpiSsm *ssm, FpDevice *dev)
+       synatlsmoc_get_tls_status (self, ssm);
+       break;
+     case OPEN_HANDLE_TLS_STATUSES:
++      if (self->session != NULL && !tls_session_is_established (self->session))
++        {
++          fp_warn ("Discarding unfinished host TLS session");
++          tls_session_free (self->session);
++          self->session = NULL;
++        }
++
+       if ((self->session != NULL) && (!self->server_established))
+         {
+           fp_warn ("Host is in TLS session but sensor is not");
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.c b/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.c
+index 562c25b..b779723 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.c
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.c
+@@ -998,7 +998,15 @@ tls_session_receive_handshake (TlsSession *self, Handshake *msg, GError **error)
+ 
+         RETURN_FALSE_AND_SET_ERROR_IF_NOT_READ (read_ok);
+ 
+-        g_assert (session_id_len <= MAX_SESSION_ID_SIZE);
++        if (session_id_len > MAX_SESSION_ID_SIZE)
++          {
++            self->raised_alert_desc = SSL_AD_DECODE_ERROR;
++            g_propagate_error (error, fpi_device_error_new_msg (
++                                          FP_DEVICE_ERROR_PROTO,
++                                          "Server hello session id is too long: %u",
++                                          session_id_len));
++            return FALSE;
++          }
+ 
+ #if DEBUG_SSL
+         fp_dbg (
+@@ -1014,7 +1022,9 @@ tls_session_receive_handshake (TlsSession *self, Handshake *msg, GError **error)
+ 
+         // The windows driver does implement (broken) resuming, but it is never
+         // used
+-        memcpy (self->session_id, session_id, session_id_len);
++        g_free (self->session_id);
++        self->session_id = g_steal_pointer (&session_id);
++        self->session_id_size = session_id_len;
+ 
+         if (cipher_suite != TLS_ECDH_ECDSA_WITH_AES_256_GCM_SHA384)
+           {
+@@ -1504,6 +1514,16 @@ tls_session_receive (TlsSession *self, TlsRecord *record, GError **error)
+             gsize app_data_size;
+             const guint8 *app_data = NULL;
+ 
++            if (!tls_session_is_established (self))
++              {
++                g_propagate_error (
++                    error, fpi_device_error_new_msg (
++                               FP_DEVICE_ERROR_PROTO,
++                               "Got application data before TLS handshake finished"));
++                self->raised_alert_desc = SSL_AD_UNEXPECTED_MESSAGE;
++                return FALSE;
++              }
++
+             app_data_size = fpi_byte_reader_get_remaining (&reader);
+             read_ok = fpi_byte_reader_get_data (&reader, app_data_size, &app_data);
+ 
+@@ -1568,8 +1588,13 @@ tls_session_receive_ciphertext (TlsSession *self, guint8 *data, gsize size, GErr
+         }
+ 
+       // Read TlsCiphertext and convert to plaintext
+-      tls_session_decrypt (self, content_type, version, cfrag, cfrag_size, &pfrag,
+-                           &pfrag_size, &local_error);
++      if (!tls_session_decrypt (self, content_type, version, cfrag, cfrag_size,
++                                &pfrag, &pfrag_size, &local_error))
++        {
++          g_propagate_error (error, local_error);
++          self->raised_alert_desc = SSL_AD_BAD_RECORD_MAC;
++          return FALSE;
++        }
+ 
+       TlsRecord plaintext = { .type = content_type,
+                               .version = self->version,
+@@ -1593,6 +1618,14 @@ tls_session_has_data (TlsSession *self)
+          fpi_byte_writer_get_pos (&self->content_buffer) > 0;
+ }
+ 
++gboolean
++tls_session_is_established (TlsSession *self)
++{
++  return self->handshake_phase == FINISHED &&
++         self->server_cs != TLS_NULL_WITH_NULL_NULL &&
++         self->client_cs != TLS_NULL_WITH_NULL_NULL;
++}
++
+ gboolean
+ tls_session_establish (TlsSession *self, GError **error)
+ {
+@@ -1706,7 +1739,14 @@ gboolean
+ tls_session_wrap (TlsSession *self, guint8 *pdata, gsize pdata_size, guint8 **cdata, gsize *cdata_size, GError **error)
+ {
+   GError *local_error = NULL;
+-  // g_assert(self->established);
++
++  if (!tls_session_is_established (self))
++    {
++      g_propagate_error (error, fpi_device_error_new_msg (
++                                    FP_DEVICE_ERROR_PROTO,
++                                    "TLS session is not established"));
++      return FALSE;
++    }
+ 
+   // Send application data message
+   if (!tls_session_send_application_data (self, pdata, pdata_size, &local_error))
+@@ -1728,7 +1768,14 @@ gboolean
+ tls_session_unwrap (TlsSession *self, guint8 *cdata, gsize cdata_size, guint8 **pdata, gsize *pdata_size, GError **error)
+ {
+   GError *local_error = NULL;
+-  // g_assert(self->established);
++
++  if (!tls_session_is_established (self))
++    {
++      g_propagate_error (error, fpi_device_error_new_msg (
++                                    FP_DEVICE_ERROR_PROTO,
++                                    "TLS session is not established"));
++      return FALSE;
++    }
+ 
+   // "Receive" data
+   if (!tls_session_receive_ciphertext (self, cdata, cdata_size, &local_error))
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.h b/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.h
+index c60b651..aea12a8 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.h
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/tls_session.h
+@@ -76,6 +76,7 @@ gboolean tls_session_establish (TlsSession *self, GError **error);
+ gboolean tls_session_init (TlsSession *self, SensorPairingData *pairing_data, GError **error);
+ gboolean tls_session_flush_send_buffer (TlsSession *self, guint8 **data, gsize *size, GError **error);
+ gboolean tls_session_has_data (TlsSession *self);
++gboolean tls_session_is_established (TlsSession *self);
+ gboolean tls_session_receive_ciphertext (TlsSession *self, guint8 *data, gsize size, GError **error);
+ gboolean tls_session_wrap (TlsSession *self, guint8 *pdata, gsize pdata_size, guint8 **cdata, gsize *cdata_size, GError **error);
+ gboolean tls_session_unwrap (TlsSession *self, guint8 *cdata, gsize cdata_size, guint8 **pdata, gsize *pdata_size, GError **error);
+diff --git a/libfprint/libfprint/tests/meson.build b/libfprint/libfprint/tests/meson.build
+index 5649c3d..c7e4cfe 100644
+--- a/libfprint/libfprint/tests/meson.build
++++ b/libfprint/libfprint/tests/meson.build
+@@ -333,6 +333,21 @@ if 'synatlsmoc' in drivers
+     test('synatlsmoc-kensington',
+          synatlsmoc_kensington_test,
+          suite: ['unit-tests'])
++
++    synatlsmoc_tls_test = executable(
++        'test-synatlsmoc-tls',
++        sources: [
++            'test-synatlsmoc-tls.c',
++            '../libfprint/drivers/synatlsmoc/tls_session.c',
++            '../libfprint/drivers/synatlsmoc/utils.c',
++        ],
++        dependencies: libfprint_private_dep,
++        c_args: common_cflags,
++        install: false,
++    )
++    test('synatlsmoc-tls',
++         synatlsmoc_tls_test,
++         suite: ['unit-tests'])
+ endif
+ 
+ # Run udev rule generator with fatal warnings
+diff --git a/libfprint/libfprint/tests/test-synatlsmoc-tls.c b/libfprint/libfprint/tests/test-synatlsmoc-tls.c
+new file mode 100644
+index 0000000..034faf8
+--- /dev/null
++++ b/libfprint/libfprint/tests/test-synatlsmoc-tls.c
+@@ -0,0 +1,148 @@
++/*
++ * Unit tests for synatlsmoc TLS session hardening.
++ *
++ * Copyright (c) 2026 VeriMarkOnLinux contributors
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#include <glib.h>
++
++#include "drivers/synatlsmoc/tls_session.h"
++
++static TlsSession *
++started_session (SensorPairingData *pairing)
++{
++  g_autoptr (GError) error = NULL;
++  g_autofree guint8 *hello = NULL;
++  gsize hello_size = 0;
++  TlsSession *session = tls_session_new ();
++
++  g_assert_true (tls_session_init (session, pairing, &error));
++  g_assert_true (tls_session_establish (session, &error));
++  g_assert_true (tls_session_flush_send_buffer (session, &hello, &hello_size,
++                                                &error));
++  g_assert_no_error (error);
++  g_assert_cmpuint (hello_size, >, 0);
++  g_assert_false (tls_session_is_established (session));
++
++  return session;
++}
++
++static GByteArray *
++server_hello_record (guint8 session_id_len)
++{
++  GByteArray *body = g_byte_array_new ();
++  GByteArray *record = g_byte_array_new ();
++  const guint8 version[] = { 0x03, 0x03 };
++  guint8 random[32] = { 0 };
++  guint8 session_id[255];
++  const guint8 suite_and_compression[] = { 0xc0, 0x2e, 0x00 };
++
++  memset (session_id, 0x41, sizeof (session_id));
++  g_byte_array_append (body, version, sizeof (version));
++  g_byte_array_append (body, random, sizeof (random));
++  g_byte_array_append (body, &session_id_len, 1);
++  g_byte_array_append (body, session_id, session_id_len);
++  g_byte_array_append (body, suite_and_compression,
++                       sizeof (suite_and_compression));
++
++  const guint8 header[] = {
++    0x16, 0x03, 0x03, 0x00, (guint8) (body->len + 4),
++    0x02, 0x00, 0x00, (guint8) body->len,
++  };
++  g_byte_array_append (record, header, sizeof (header));
++  g_byte_array_append (record, body->data, body->len);
++  g_byte_array_unref (body);
++
++  return record;
++}
++
++static void
++test_plaintext_application_data_rejected (void)
++{
++  SensorPairingData pairing = { 0 };
++  g_autoptr (GError) error = NULL;
++  g_autofree guint8 *pdata = NULL;
++  gsize pdata_size = 0;
++  guint8 record[] = { 0x17, 0x03, 0x03, 0x00, 0x02, 0x00, 0x00 };
++  TlsSession *session = started_session (&pairing);
++
++  g_assert_false (tls_session_receive_ciphertext (session, record,
++                                                  sizeof (record), &error));
++  g_assert_nonnull (error);
++  g_clear_error (&error);
++
++  g_assert_false (tls_session_unwrap (session, record, sizeof (record), &pdata,
++                                      &pdata_size, &error));
++  g_assert_nonnull (error);
++
++  tls_session_free (session);
++}
++
++static void
++test_wrap_requires_established_session (void)
++{
++  SensorPairingData pairing = { 0 };
++  g_autoptr (GError) error = NULL;
++  g_autofree guint8 *cdata = NULL;
++  gsize cdata_size = 0;
++  guint8 command[] = { 0x01 };
++  TlsSession *session = started_session (&pairing);
++
++  g_assert_false (tls_session_wrap (session, command, sizeof (command), &cdata,
++                                    &cdata_size, &error));
++  g_assert_nonnull (error);
++  g_assert_null (cdata);
++
++  tls_session_free (session);
++}
++
++static void
++test_server_hello_session_id_lengths (void)
++{
++  const guint8 lengths[] = { 0, 7, 32 };
++
++  for (gsize i = 0; i < G_N_ELEMENTS (lengths); i++)
++    {
++      SensorPairingData pairing = { 0 };
++      g_autoptr (GError) error = NULL;
++      g_autoptr (GByteArray) record = server_hello_record (lengths[i]);
++      TlsSession *session = started_session (&pairing);
++
++      tls_session_receive_ciphertext (session, record->data, record->len,
++                                      &error);
++      g_assert_false (tls_session_is_established (session));
++      tls_session_free (session);
++    }
++}
++
++static void
++test_server_hello_session_id_too_long (void)
++{
++  SensorPairingData pairing = { 0 };
++  g_autoptr (GError) error = NULL;
++  g_autoptr (GByteArray) record = server_hello_record (33);
++  TlsSession *session = started_session (&pairing);
++
++  g_assert_false (tls_session_receive_ciphertext (session, record->data,
++                                                  record->len, &error));
++  g_assert_nonnull (error);
++  g_assert_nonnull (strstr (error->message, "session id is too long"));
++
++  tls_session_free (session);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++  g_test_add_func ("/synatlsmoc/tls/plaintext-application-data-rejected",
++                   test_plaintext_application_data_rejected);
++  g_test_add_func ("/synatlsmoc/tls/wrap-requires-established-session",
++                   test_wrap_requires_established_session);
++  g_test_add_func ("/synatlsmoc/tls/server-hello-session-id-lengths",
++                   test_server_hello_session_id_lengths);
++  g_test_add_func ("/synatlsmoc/tls/server-hello-session-id-too-long",
++                   test_server_hello_session_id_too_long);
++  return g_test_run ();
++}
+-- 
+2.53.0
+

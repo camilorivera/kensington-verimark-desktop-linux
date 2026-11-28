@@ -75,7 +75,7 @@ build_env meson setup "${reconfigure[@]}" \
 
 build_env ninja -C "${build_dir}"
 build_env meson test -C "${build_dir}" \
-  synatlsmoc-kensington --print-errorlogs
+  synatlsmoc-kensington synatlsmoc-tls --print-errorlogs
 
 library="${build_dir}/libfprint/libfprint-2.so.2.0.0"
 if [[ ! -f ${library} ]]; then
