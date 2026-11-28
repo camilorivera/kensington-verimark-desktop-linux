@@ -55,7 +55,7 @@ fi
 
 distrobox enter "${container_name}" -- ninja -C "${build_dir}"
 distrobox enter "${container_name}" -- meson test -C "${build_dir}" \
-  synatlsmoc-kensington --print-errorlogs
+  synatlsmoc-kensington synatlsmoc-tls --print-errorlogs
 
 library="${build_dir}/libfprint/libfprint-2.so.2.0.0"
 if [[ ! -f ${library} ]]; then
